@@ -94,8 +94,11 @@ type checkpointKey struct {
 // continues the readChangeStream loop without returning, so its deferred
 // remove never fires on retry: a stalled reader keeps its entry and the
 // minimum cannot jump forward past it (which would mask the stall).
-// Conversely, a child reader registers at cpr.StartTimestamp, which is >=
-// the parent's lastTs, so the minimum stays continuous across handoffs.
+// Conversely, a child's checkpoint is pinned at cpr.StartTimestamp the
+// moment its child-partition record is first seen (before any parent can
+// exit), and the child reader re-registers at the same key and timestamp
+// on entry — cpr.StartTimestamp is >= the parent's lastTs, so the minimum
+// stays continuous across both splits and merges.
 type checkpointTracker struct {
 	mu      sync.Mutex
 	entries map[checkpointKey]time.Time
@@ -515,6 +518,18 @@ func (b *spannerBroadcaster) handleChildPartitionsRecord(ctx context.Context, cp
 
 		if _, exists := b.pendingChildren[token]; !exists {
 			b.pendingChildren[token] = len(cp.ParentPartitionTokens)
+			// Pin the child's checkpoint from the moment its record is
+			// first seen — before any parent can exit and, for merges,
+			// before the last parent triggers the reader launch. This
+			// covers both handoff gaps: the split case (the child
+			// goroutine may be scheduled only after the parent's deferred
+			// remove) and the merge case (the first of several parents
+			// exits while a lagging sibling has not yet seen the record).
+			// Until the child reader registers itself at the same key and
+			// start timestamp, this placeholder keeps the minimum pinned
+			// at the handoff frontier instead of jumping forward past it
+			// or reporting no active readers.
+			checkpoints.register(checkpointKey{broadcaster: b, token: token}, startTs)
 		}
 		b.pendingChildren[token]--
 
