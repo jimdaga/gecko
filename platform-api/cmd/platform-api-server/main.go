@@ -24,10 +24,12 @@ import (
 	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/memory"
 	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/postgres"
 	spannerbackend "github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/spanner"
+	"github.com/openshift-online/gecko/orlop/pkg/apiserver/types"
 	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 	"github.com/openshift-online/gecko/platform-api/pkg/authn"
 	"github.com/openshift-online/gecko/platform-api/pkg/authz"
 	"github.com/openshift-online/gecko/platform-api/pkg/featureflags"
+	"github.com/openshift-online/gecko/platform-api/pkg/publicmetrics"
 	"github.com/openshift-online/gecko/platform-api/pkg/replicationguard"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -54,6 +56,7 @@ func main() {
 		devAuth              bool
 		migrateOnly          bool
 		allowIAMApplications bool
+		publicAPIMetrics     bool
 	)
 
 	flag.StringVar(&address, "address", "0.0.0.0", "address to bind to")
@@ -74,6 +77,7 @@ func main() {
 	flag.BoolVar(&devAuth, "dev-auth", false, "accept X-Dev-User for public API authentication (local development only)")
 	flag.BoolVar(&migrateOnly, "migrate-only", false, "run Spanner DDL migrations and exit (for PreSync Jobs)")
 	flag.BoolVar(&allowIAMApplications, "enable-iam-application-writes", false, "allow new IAM application assertions after compatible API and controllers are deployed")
+	flag.BoolVar(&publicAPIMetrics, "public-api-metrics", true, "record public API golden-signal metrics (served on the private metrics endpoint)")
 	flag.Parse()
 
 	logger := stdr.New(nil)
@@ -276,11 +280,19 @@ func main() {
 			DisableAuth:              disableAuth,
 		},
 		Public: apiserver.PublicAPIOptions{
-			Enable:            enablePublic,
-			Address:           publicAddress,
-			Port:              publicPort,
-			Resources:         publicResources,
-			Scheme:            getPublicScheme(),
+			Enable:    enablePublic,
+			Address:   publicAddress,
+			Port:      publicPort,
+			Resources: publicResources,
+			Scheme:    getPublicScheme(),
+			// The static Middleware slot runs ahead of the MiddlewareFactory
+			// output — orlop appends factory middleware after the static
+			// slice — so the golden-signal metrics middleware sees requests
+			// before authentication and 401/403/429 responses are counted
+			// under the correct resource bucket (D-03). Gated by
+			// --public-api-metrics (D-07); when the public API itself is
+			// disabled the public server is not built and no metrics flow.
+			Middleware:        publicMetricsMiddleware(publicAPIMetrics, publicResources),
 			MiddlewareFactory: publicMiddlewareFactory,
 		},
 		StorageFactory: storageFactory,
@@ -354,6 +366,24 @@ func conditionalAuthorizationMiddleware(evaluator booleanFeatureFlagEvaluator, a
 			}
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// publicMetricsMiddleware returns the public API golden-signal metrics
+// middleware for the static Public.Middleware slot, recording the
+// gecko_apiserver_* series into the legacyregistry served only on the
+// private metrics endpoint.
+//
+// When enabled is false it returns nil — no middleware is appended and the
+// metric vecs are never registered, so a deployment with metrics disabled
+// does not export always-zero series, mirroring the replication write
+// guard's disabled-deployment rationale (D-07 kill switch).
+func publicMetricsMiddleware(enabled bool, resources []types.ResourceInfo) []func(http.Handler) http.Handler {
+	if !enabled {
+		return nil
+	}
+	return []func(http.Handler) http.Handler{
+		publicmetrics.Middleware(publicmetrics.Config{Resources: resources}),
 	}
 }
 
