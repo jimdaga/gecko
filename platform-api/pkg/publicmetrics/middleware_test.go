@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/openshift-online/gecko/orlop/pkg/apiserver/types"
 	publicv1 "github.com/openshift-online/gecko/platform-api/api/public/v1"
+	"github.com/openshift-online/gecko/platform-api/pkg/authn"
 
 	"k8s.io/component-base/metrics/legacyregistry"
 )
@@ -489,4 +491,203 @@ func TestMiddleware_WatchRequests(t *testing.T) {
 			t.Fatalf("histogram sample count delta = %d, want 1", histogramAfter-histogramBefore)
 		}
 	})
+}
+
+// TestMiddleware_PathLabelBucketsRequests pins APIS-04 (D-02, D-04):
+// requests differing only in namespace or resource name produce identical
+// path label values — the route pattern, never the URI — and non-resource
+// routes (discovery, health), unmatched 404s, and 405s fall to /other.
+func TestMiddleware_PathLabelBucketsRequests(t *testing.T) {
+	router := newTestRouter(t)
+
+	t.Run("namespace and name never become label values", func(t *testing.T) {
+		itemBucket := apiPrefix + "/namespaces/{namespace}/clusters/{name}"
+		before := publicRequestCount(t, http.MethodGet, itemBucket, "200")
+		rawBefore := publicRequestCount(t, http.MethodGet,
+			apiPrefix+"/namespaces/customer-a/clusters/c1", "200")
+		for _, path := range []string{
+			apiPrefix + "/namespaces/customer-a/clusters/c1",
+			apiPrefix + "/namespaces/customer-b/clusters/c2",
+		} {
+			response := fire(t, router, http.MethodGet, path)
+			if response.Code != http.StatusOK {
+				t.Fatalf("GET %s: status = %d, want %d", path, response.Code, http.StatusOK)
+			}
+		}
+		if got := publicRequestCount(t, http.MethodGet, itemBucket, "200"); got != before+2 {
+			t.Fatalf("both URLs must land on the identical pattern bucket %q: requests_total = %v, want %v",
+				itemBucket, got, before+2)
+		}
+		if got := publicRequestCount(t, http.MethodGet,
+			apiPrefix+"/namespaces/customer-a/clusters/c1", "200"); got != rawBefore {
+			t.Fatalf("raw request URI recorded as a path label value: requests_total = %v, want %v",
+				rawBefore, got)
+		}
+	})
+
+	// The /other battery from the research's empirical chi table: every case
+	// must record path="/other" (D-04).
+	t.Run("non-resource, unmatched, and method-not-allowed requests fall to /other", func(t *testing.T) {
+		for _, test := range []struct {
+			name       string
+			method     string
+			path       string
+			wantStatus int
+		}{
+			{name: "discovery", method: http.MethodGet, path: "/apis", wantStatus: http.StatusOK},
+			{name: "health", method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK},
+			{name: "unmatched resource path", method: http.MethodGet,
+				path: apiPrefix + "/nonexistent", wantStatus: http.StatusNotFound},
+			{name: "delete on a collection has no route", method: http.MethodDelete,
+				path: apiPrefix + "/namespaces/customer/clusters", wantStatus: http.StatusMethodNotAllowed},
+			{name: "post on an item has no route", method: http.MethodPost,
+				path: apiPrefix + "/channels/x", wantStatus: http.StatusMethodNotAllowed},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				before := publicRequestCount(t, test.method, "/other", strconv.Itoa(test.wantStatus))
+				response := fire(t, router, test.method, test.path)
+				if response.Code != test.wantStatus {
+					t.Fatalf("%s %s: status = %d, want %d",
+						test.method, test.path, response.Code, test.wantStatus)
+				}
+				if got := publicRequestCount(t, test.method, "/other",
+					strconv.Itoa(test.wantStatus)); got != before+1 {
+					t.Fatalf("%s %s: requests_total{path=\"/other\"} delta = %v, want 1",
+						test.method, test.path, got-before)
+				}
+			})
+		}
+	})
+}
+
+// TestMiddleware_CountsAuthnRejections pins D-03's chain position: the
+// metrics middleware must run OUTERMOST so a request rejected by authn with
+// 401 is still counted under its resource bucket with the exact code. This
+// is the inverse of guard_test.go's TestAuthenticationRunsBeforeFollowerGuard
+// nesting, where authn outside the guard is correct; here authn must sit
+// inside the metrics middleware — a middleware placed after authn would
+// silently lose 401/403/429 responses.
+func TestMiddleware_CountsAuthnRejections(t *testing.T) {
+	bucket := apiPrefix + "/namespaces/{namespace}/clusters"
+	// newTestRouter appends extraMiddleware after the metrics middleware, so
+	// the chain is metrics-outermost / authn-inner — the same order orlop's
+	// server gives the static Middleware slot ahead of the authn-bearing
+	// factory slice.
+	router := newTestRouter(t, authn.Middleware(authn.Config{}))
+
+	before := publicRequestCount(t, http.MethodPost, bucket, "401")
+	otherBefore := publicRequestCount(t, http.MethodPost, "/other", "401")
+	// No identity header: authn must reject the request with 401. The
+	// request goes through the router — never a bare composed handler, which
+	// bypasses chi entirely and drops the bucket to /other.
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
+		apiPrefix+"/namespaces/customer/clusters", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusUnauthorized)
+	}
+	if got := publicRequestCount(t, http.MethodPost, bucket, "401"); got != before+1 {
+		t.Fatalf("401 must be counted under the resource bucket %q: requests_total delta = %v, want 1",
+			bucket, got-before)
+	}
+	if got := publicRequestCount(t, http.MethodPost, "/other", "401"); got != otherBefore {
+		t.Fatalf("authn rejection must not fall to /other: requests_total{/other} moved from %v to %v",
+			otherBefore, got)
+	}
+}
+
+// TestMiddleware_BoundedMethodLabel pins the T-01-02 mitigation: arbitrary
+// client-supplied method tokens collapse to "other" so the method label
+// cannot grow unbounded series; standard methods pass through verbatim.
+func TestMiddleware_BoundedMethodLabel(t *testing.T) {
+	router := newTestRouter(t)
+
+	t.Run("non-standard method collapses to other", func(t *testing.T) {
+		before := publicRequestCount(t, "other", "/other", strconv.Itoa(http.StatusMethodNotAllowed))
+		response := fire(t, router, "FROB", apiPrefix+"/namespaces/customer/clusters/c1")
+		if response.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want %d", response.Code, http.StatusMethodNotAllowed)
+		}
+		if got := publicRequestCount(t, "other", "/other",
+			strconv.Itoa(http.StatusMethodNotAllowed)); got != before+1 {
+			t.Fatalf("requests_total{method=\"other\"} delta = %v, want 1", got-before)
+		}
+	})
+
+	t.Run("standard method is recorded verbatim", func(t *testing.T) {
+		before := publicRequestCount(t, http.MethodGet, apiPrefix+"/channels", "200")
+		response := fire(t, router, http.MethodGet, apiPrefix+"/channels")
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
+		}
+		if got := publicRequestCount(t, http.MethodGet, apiPrefix+"/channels", "200"); got != before+1 {
+			t.Fatalf("requests_total{method=\"GET\"} delta = %v, want 1", got-before)
+		}
+	})
+}
+
+// TestMiddleware_NoRawURIsInLabels pins the APIS-04 security posture
+// (BNDS-01): after a battery including dotted and percent-encoded
+// customer-controlled segments, every path label value across every gathered
+// gecko_apiserver_* family is a member of the pattern allowlist plus /other,
+// and every method label value is one of the eight normalized values — no
+// raw URI, namespace, or resource name ever becomes a label value.
+func TestMiddleware_NoRawURIsInLabels(t *testing.T) {
+	router := newTestRouter(t)
+
+	for _, request := range []struct{ method, path string }{
+		{http.MethodGet, apiPrefix + "/namespaces/customer-a/clusters/c1"},
+		{http.MethodGet, apiPrefix + "/namespaces/customer-b/clusters/c2"},
+		{http.MethodGet, apiPrefix + "/namespaces/customer/clusters/a.b.c"},
+		{http.MethodGet, apiPrefix + "/namespaces/customer/clusters/x%2Ey"},
+		{http.MethodGet, apiPrefix + "/namespaces/customer%2Fchild/clusters"},
+		{http.MethodGet, apiPrefix + "/namespaces/customer/clusters/c%2Fd"},
+		{http.MethodGet, apiPrefix + "/nonexistent"},
+		{"FROB", apiPrefix + "/namespaces/customer/clusters/c1"},
+	} {
+		fire(t, router, request.method, request.path)
+	}
+
+	allowedPaths := map[string]struct{}{"/other": {}}
+	for pattern := range buildResourcePatterns(testResources()) {
+		allowedPaths[pattern] = struct{}{}
+	}
+	allowedMethods := map[string]struct{}{
+		http.MethodGet: {}, http.MethodHead: {}, http.MethodPost: {},
+		http.MethodPut: {}, http.MethodPatch: {}, http.MethodDelete: {},
+		http.MethodOptions: {}, "other": {},
+	}
+
+	families, err := legacyregistry.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seriesChecked := 0
+	for _, family := range families {
+		if !strings.HasPrefix(family.GetName(), "gecko_apiserver_") {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "path":
+					if _, ok := allowedPaths[label.GetValue()]; !ok {
+						t.Errorf("%s: path label value %q is not in the pattern allowlist",
+							family.GetName(), label.GetValue())
+					}
+				case "method":
+					if _, ok := allowedMethods[label.GetValue()]; !ok {
+						t.Errorf("%s: method label value %q is not normalized",
+							family.GetName(), label.GetValue())
+					}
+				}
+			}
+			seriesChecked++
+		}
+	}
+	if seriesChecked == 0 {
+		t.Fatal("no gecko_apiserver_* series gathered to walk")
+	}
 }
