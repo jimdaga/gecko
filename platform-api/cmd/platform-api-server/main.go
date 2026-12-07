@@ -80,7 +80,7 @@ func main() {
 	flag.BoolVar(&migrateOnly, "migrate-only", false, "run Spanner DDL migrations and exit (for PreSync Jobs)")
 	flag.BoolVar(&allowIAMApplications, "enable-iam-application-writes", false, "allow new IAM application assertions after compatible API and controllers are deployed")
 	flag.BoolVar(&publicAPIMetrics, "public-api-metrics", true, "record public API golden-signal metrics (served on the private metrics endpoint)")
-	flag.BoolVar(&allowUnauthMetrics, "private-metrics-always-allow", true, "allow unauthenticated scrapes of the private /metrics endpoint by adding it to the authorization always-allow paths (served only on the private port; kill switch for scrape collection)")
+	flag.BoolVar(&allowUnauthMetrics, "private-metrics-always-allow", false, "allow unauthenticated scrapes of the private /metrics endpoint by adding it to the authorization always-allow paths (served only on the private port; the Helm chart enables it explicitly for GMP collection — bare/kustomize deployments must opt in)")
 	flag.Parse()
 
 	logger := stdr.New(nil)
