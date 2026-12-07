@@ -34,6 +34,8 @@ var descOldestCheckpoint = metrics.NewDesc(
 // changestreamCollector is a pull-style StableCollector:
 // CollectWithStability reads the injected accessor at scrape time and
 // emits the gauge only while a partition reader is active.
+//
+//nolint:kubeapilinter // A Prometheus collector is runtime plumbing, not a serialized API type.
 type changestreamCollector struct {
 	metrics.BaseStableCollector
 	oldest func() (time.Time, bool)

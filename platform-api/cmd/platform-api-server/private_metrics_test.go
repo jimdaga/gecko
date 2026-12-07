@@ -101,6 +101,10 @@ func startPrivateMetricsTestServer(t *testing.T, disableAuth, allowUnauthMetrics
 	t.Cleanup(insecureClient.CloseIdleConnections)
 
 	baseURL := fmt.Sprintf("https://127.0.0.1:%d", privatePort)
+	healthzReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("build /healthz readiness request: %v", err)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
@@ -108,7 +112,7 @@ func startPrivateMetricsTestServer(t *testing.T, disableAuth, allowUnauthMetrics
 			t.Fatalf("API server stopped before becoming ready: %v", runErr)
 		default:
 		}
-		resp, err := insecureClient.Get(baseURL + "/healthz")
+		resp, err := insecureClient.Do(healthzReq)
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -125,7 +129,11 @@ func startPrivateMetricsTestServer(t *testing.T, disableAuth, allowUnauthMetrics
 // code with the response body.
 func privateMetricsGet(t *testing.T, client *http.Client, url string) (int, string) {
 	t.Helper()
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("build GET %s: %v", url, err)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
