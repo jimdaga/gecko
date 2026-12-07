@@ -185,12 +185,27 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 		t.Fatalf("GET %s = %d, want %d", privateMetricsURL, response.StatusCode, http.StatusOK)
 	}
 	exposition := string(body)
+	// assertSeries proves the counter/histogram series for the exact
+	// (method, path, code) combination exists in the exposition — label
+	// order in the text format is an implementation detail, so match the
+	// three labels within a single metric line.
+	assertSeries := func(family, method, path, code string) {
+		for _, line := range strings.Split(exposition, "\n") {
+			if strings.HasPrefix(line, family+"{") &&
+				strings.Contains(line, `method="`+method+`"`) &&
+				strings.Contains(line, `path="`+path+`"`) &&
+				strings.Contains(line, `code="`+code+`"`) {
+				return
+			}
+		}
+		t.Errorf("private /metrics exposition missing %s series for method=%s path=%s code=%s",
+			family, method, path, code)
+	}
 	for _, want := range []string{
 		"gecko_apiserver_requests_total{",
 		`path="` + apiPrefix + `/channels"`,
 		`code="200"`,
 		`path="/other"`,
-		`method="OPTIONS"`,
 		"gecko_apiserver_request_duration_seconds",
 		"gecko_apiserver_inflight_requests",
 	} {
@@ -198,6 +213,10 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 			t.Errorf("private /metrics exposition missing %q", want)
 		}
 	}
+	// The CORS preflight must be counted as a single OPTIONS/other/200
+	// series in BOTH the counter and the duration histogram.
+	assertSeries("gecko_apiserver_requests_total", http.MethodOptions, "/other", "200")
+	assertSeries("gecko_apiserver_request_duration_seconds_count", http.MethodOptions, "/other", "200")
 
 	// The public router must not serve /metrics (APIS-05, public half).
 	// The probe carries the ESPv2 identity header so the response reflects

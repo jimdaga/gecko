@@ -1,6 +1,7 @@
 package spanner
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -157,5 +158,42 @@ func TestCheckpointHeartbeatAdvancement(t *testing.T) {
 	}
 	if _, ok := OldestActiveCheckpoint(); ok {
 		t.Error("OldestActiveCheckpoint() ok=true after Close, want false (no active readers)")
+	}
+}
+
+// TestCheckpointSweepOnContextCancellation pins the pending-child cleanup:
+// when the broadcaster's context is canceled, placeholder entries for
+// announced-but-never-launched children (a merge whose second parent never
+// reported the record) are removed by the exiting readers, so
+// OldestActiveCheckpoint cannot stay pinned at a frontier nobody reads. A
+// parent reader with a canceled context never touches the Spanner client —
+// it registers, hits ctx.Done, sweeps, and returns — so the test needs no
+// emulator.
+func TestCheckpointSweepOnContextCancellation(t *testing.T) {
+	frontier := time.Unix(1700000200, 0).UTC()
+	b := &spannerBroadcaster{}
+	// One announced-but-never-launched child (pending, not spawned).
+	b.pendingChildren = map[string]int{"never-spawned": 1}
+	childKey := checkpointKey{broadcaster: b, token: "never-spawned"}
+	checkpoints.register(childKey, frontier)
+
+	// A parent reader for a different partition exits via context
+	// cancellation; its exit sweep must remove the pending child's
+	// placeholder along with its own entry.
+	parentToken := "parent-a"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b.readChangeStream(ctx, &parentToken, frontier.Add(-10*time.Second))
+
+	checkpoints.mu.Lock()
+	_, childPresent := checkpoints.entries[childKey]
+	parentKey := checkpointKey{broadcaster: b, token: parentToken}
+	_, parentPresent := checkpoints.entries[parentKey]
+	checkpoints.mu.Unlock()
+	if childPresent {
+		t.Error("pending child placeholder survived context cancellation; it must be swept (no reader will ever launch for it)")
+	}
+	if parentPresent {
+		t.Error("parent reader entry survived its own exit")
 	}
 }

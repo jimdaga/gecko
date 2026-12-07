@@ -283,6 +283,18 @@ func (b *spannerBroadcaster) readChangeStream(ctx context.Context, partitionToke
 		key.token = *partitionToken
 	}
 	checkpoints.register(key, startTs)
+	// When the broadcaster's context is canceled, no reader will ever
+	// launch for announced-but-never-spawned children (e.g. a merge whose
+	// second parent never reported the record): their placeholder entries
+	// must not outlive the readers, or OldestActiveCheckpoint keeps
+	// returning a handoff frontier nobody reads. Runs on every
+	// cancellation exit path; Close's removeAll remains the final
+	// backstop. Launched children are left to their own readers.
+	defer func() {
+		if ctx.Err() != nil {
+			b.sweepPendingCheckpoints()
+		}
+	}()
 	defer checkpoints.remove(key)
 
 	for {
@@ -500,6 +512,20 @@ func jsonInt64(v any) (int64, bool) {
 		return i, err == nil
 	default:
 		return 0, false
+	}
+}
+
+// sweepPendingCheckpoints removes placeholder checkpoint entries for child
+// partitions that were announced but never launched. It runs when the
+// broadcaster's context is canceled: no reader will ever start for those
+// children, and a lingering placeholder would keep OldestActiveCheckpoint
+// pinned at a handoff frontier nobody reads. Launched children
+// (spawnedChildren) are left to their own readers' removal.
+func (b *spannerBroadcaster) sweepPendingCheckpoints() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for token := range b.pendingChildren {
+		checkpoints.remove(checkpointKey{broadcaster: b, token: token})
 	}
 }
 
