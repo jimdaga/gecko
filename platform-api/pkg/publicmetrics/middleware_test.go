@@ -135,6 +135,21 @@ func fire(t *testing.T, router http.Handler, method, path string) *httptest.Resp
 	return response
 }
 
+// fireExpectPanic sends one request at a router whose inner handler chain
+// deliberately panics, recovers the panic, and fails when none propagated:
+// the metrics middleware must record completion during panic unwinding while
+// leaving crash semantics intact (WR-01). httptest never recovers, so the
+// test must.
+func fireExpectPanic(t *testing.T, router http.Handler, method, path string) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("handler panic must propagate through the metrics middleware")
+		}
+	}()
+	fire(t, router, method, path)
+}
+
 // blockingMiddleware returns middleware that closes entered, then blocks
 // until release is closed before continuing to the next handler. It holds a
 // request inside the route stack so tests can observe the in-flight gauge
@@ -145,6 +160,22 @@ func blockingMiddleware(entered, release chan struct{}) func(http.Handler) http.
 			close(entered)
 			<-release
 			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// panickingMiddleware returns middleware that panics without invoking the
+// next handler, optionally writing status to the ResponseWriter first, so
+// tests can drive a handler crash through the metrics middleware (WR-01). A
+// status of 0 writes nothing, leaving the panicked request on the recorder's
+// implicit-200 default code.
+func panickingMiddleware(status int) func(http.Handler) http.Handler {
+	return func(_ http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if status != 0 {
+				w.WriteHeader(status)
+			}
+			panic("publicmetrics panic-safety probe on " + r.Method)
 		})
 	}
 }
@@ -380,6 +411,55 @@ func TestMiddleware_TracksInflightRequests(t *testing.T) {
 	if got := publicInflightValue(t, bucket); got != 0 {
 		t.Fatalf("inflight after handler completed = %v, want 0", got)
 	}
+}
+
+// TestMiddleware_PanicStillRecordsCompletion pins WR-01: observability
+// middleware must survive the failure it is observing. When the inner
+// handler chain panics, the deferred completion path still runs during
+// unwinding — the in-flight gauge returns to 0 instead of leaking forever,
+// and the panicked request is counted in requests_total and observed in the
+// duration histogram instead of silently vanishing. The panic itself must
+// keep propagating (net/http recovers handler panics per-connection in
+// production; these tests recover explicitly because httptest does not).
+func TestMiddleware_PanicStillRecordsCompletion(t *testing.T) {
+	bucket := apiPrefix + "/namespaces/{namespace}/clusters/{name}"
+	path := apiPrefix + "/namespaces/customer/clusters/c1"
+
+	t.Run("panic before any write keeps the implicit-200 code", func(t *testing.T) {
+		router := newTestRouter(t, panickingMiddleware(0))
+		counterBefore := publicRequestCount(t, http.MethodGet, bucket, "200")
+		histogramBefore, _ := publicHistogramSamples(t, http.MethodGet, bucket, "200")
+
+		fireExpectPanic(t, router, http.MethodGet, path)
+
+		if got := publicInflightValue(t, bucket); got != 0 {
+			t.Fatalf("inflight after handler panic = %v, want 0 (no permanent gauge leak)", got)
+		}
+		if got := publicRequestCount(t, http.MethodGet, bucket, "200"); got != counterBefore+1 {
+			t.Fatalf("panicked request must still be counted: requests_total delta = %v, want 1",
+				got-counterBefore)
+		}
+		histogramAfter, _ := publicHistogramSamples(t, http.MethodGet, bucket, "200")
+		if histogramAfter != histogramBefore+1 {
+			t.Fatalf("panicked request must still be observed: histogram sample count delta = %d, want 1",
+				histogramAfter-histogramBefore)
+		}
+	})
+
+	t.Run("panic after WriteHeader records the written code", func(t *testing.T) {
+		router := newTestRouter(t, panickingMiddleware(http.StatusInternalServerError))
+		counterBefore := publicRequestCount(t, http.MethodGet, bucket, "500")
+
+		fireExpectPanic(t, router, http.MethodGet, path)
+
+		if got := publicInflightValue(t, bucket); got != 0 {
+			t.Fatalf("inflight after handler panic = %v, want 0 (no permanent gauge leak)", got)
+		}
+		if got := publicRequestCount(t, http.MethodGet, bucket, "500"); got != counterBefore+1 {
+			t.Fatalf("panicked request must be counted under its written code: requests_total delta = %v, want 1",
+				got-counterBefore)
+		}
+	})
 }
 
 // TestMiddleware_WatchRequests pins D-01: watch requests (GET with

@@ -88,6 +88,11 @@ type Config struct {
 // requests (GET with watch=true) are counted in requests_total but excluded
 // from the duration histogram and the in-flight gauge, mirroring the
 // kube-apiserver's treatment of long-running requests (D-01).
+//
+// Completion is recorded in a deferred closure, so a handler panic still
+// decrements the in-flight gauge and counts the request in all three
+// metrics — observability middleware must survive the failure it observes.
+// The panic itself propagates unchanged after the recording runs (WR-01).
 func Middleware(config Config) func(http.Handler) http.Handler {
 	patterns := buildResourcePatterns(config.Resources)
 	// Register the metric vecs exactly once per process, at construction:
@@ -111,13 +116,23 @@ func Middleware(config Config) func(http.Handler) http.Handler {
 			}
 			recorder := newStatusRecorder(w)
 			start := time.Now()
+			// Completion is recorded in a deferred closure so it also runs
+			// while a handler panic unwinds (WR-01): nothing in orlop's
+			// public middleware chain recovers, and net/http recovers the
+			// panic per-connection, so a straight-line completion path would
+			// permanently leak the in-flight gauge and silently drop the
+			// panicked request from all three metrics. The panic still
+			// propagates once this closure returns, preserving crash
+			// semantics — only the recording becomes panic-safe.
+			defer func() {
+				code := strconv.Itoa(recorder.status)
+				if !watch {
+					inflight.WithLabelValues(bucket).Dec()
+					durations.WithLabelValues(method, bucket, code).Observe(time.Since(start).Seconds())
+				}
+				requests.WithLabelValues(method, bucket, code).Inc()
+			}()
 			next.ServeHTTP(recorder, r)
-			code := strconv.Itoa(recorder.status)
-			if !watch {
-				inflight.WithLabelValues(bucket).Dec()
-				durations.WithLabelValues(method, bucket, code).Observe(time.Since(start).Seconds())
-			}
-			requests.WithLabelValues(method, bucket, code).Inc()
 		})
 	}
 }
