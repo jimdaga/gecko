@@ -51,6 +51,20 @@ publicApi:
     # endpoint. Kill switch for the gecko_apiserver_* series.
     enabled: true
 
+privateApi:
+  metrics:
+    # Unauthenticated /metrics scrape exemption on the private 8443 port:
+    # /metrics joins the delegated authorization always-allow paths while
+    # anonymous authentication stays enabled and is load-bearing for the
+    # scrape. The exposure is bounded operational series (apiserver_*,
+    # gecko_*, replication_*, go_*, process_*) on a cluster-internal port.
+    # A token-based RBAC scrape alternative (PodMonitoring Bearer
+    # authorization + nonResourceURLs ClusterRole + collector secret-read
+    # Role) was evaluated and rejected for its higher operational cost at
+    # equivalent observability. This value is the deployment-config kill
+    # switch rendered as the --private-metrics-always-allow arg.
+    alwaysAllow: true
+
 iamApplications:
   # Enable only after ALL API replicas and dependent controllers understand IAM
   # history and dispatch prerequisites. Keep disabled throughout Phase 1.
@@ -121,6 +135,16 @@ strategy:
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
+
+podMonitoring:
+  # GMP managed collection (monitoring.googleapis.com/v1 PodMonitoring)
+  # scraping the private /metrics endpoint. The CRD ships with the GMP
+  # operator — present on region clusters, absent on local/dev clusters
+  # where applying the CR would fail the install. Region overlays enable
+  # this.
+  enabled: false
+  # Scrape interval (GMP minimum is 5s; 30s is the documented default).
+  interval: 30s
 
 revisionHistoryLimit: 10
 # Allow the Gateway NEG to detach the Pod before either container exits.

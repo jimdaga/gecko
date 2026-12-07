@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -15,6 +17,33 @@ import (
 // executes inside the GMP collector, so its coverage is pinned here
 // (SCRA-03, research Pitfall 3).
 const keepFilterRegex = `^(apiserver_|gecko_|replication_|go_|process_).*`
+
+// helmTemplateAll renders the full chart (no --show-only) with the same base
+// settings as helmTemplateOutput, returning Helm's exact bytes. Needed for
+// disabled-gate assertions: helm template --show-only exits 1 with "could
+// not find template" when a values-gated template renders no documents, so
+// absence must be asserted against the complete render.
+func helmTemplateAll(t *testing.T, sets []string) string {
+	t.Helper()
+	helm := os.Getenv("HELM_BIN")
+	if helm == "" {
+		t.Skip("set HELM_BIN to run the local Helm packaging integration check")
+	}
+	args := []string{"template", "wif-phase1", wifChartPath,
+		"--set", "gateway.enabled=false",
+		"--set", "esp.enabled=false",
+		"--set", "publicApi.bindAddress=0.0.0.0",
+	}
+	for _, set := range sets {
+		args = append(args, "--set", set)
+	}
+	cmd := exec.CommandContext(t.Context(), helm, args...)
+	data, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Helm render: %v: %s", err, data)
+	}
+	return string(data)
+}
 
 // The values-gated GMP PodMonitoring renders the collection contract for the
 // private https port: the named container port, https scheme, TLS
@@ -48,9 +77,9 @@ func TestPodMonitoringHelm(t *testing.T) {
 		t.Fatal("enabled PodMonitoring render is missing the release fullname")
 	}
 
-	disabled := helmTemplateOutput(t, wifChartPath, append(baseSets, "podMonitoring.enabled=false"), "templates/podmonitoring.yaml")
-	if strings.TrimSpace(disabled) != "" {
-		t.Fatalf("podMonitoring.enabled=false must render no PodMonitoring, got:\n%s", disabled)
+	disabled := helmTemplateAll(t, append(baseSets, "podMonitoring.enabled=false"))
+	if strings.Contains(disabled, "kind: PodMonitoring") {
+		t.Fatal("podMonitoring.enabled=false must render no PodMonitoring")
 	}
 }
 

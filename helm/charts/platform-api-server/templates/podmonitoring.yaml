@@ -1,0 +1,26 @@
+{{- if .Values.podMonitoring.enabled }}
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: {{ include "platform-api-server.fullname" . }}
+  labels:
+    {{- include "platform-api-server.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "platform-api-server.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: https
+      scheme: https
+      interval: {{ .Values.podMonitoring.interval }}
+      tls:
+        # The serving cert's SANs are Service DNS names while the collector
+        # scrapes pod IPs, so CA verification fails without a serverName;
+        # the scraped content is bounded operational telemetry over an
+        # in-cluster connection.
+        insecureSkipVerify: true
+      metricRelabeling:
+        - action: keep
+          regex: ^(apiserver_|gecko_|replication_|go_|process_).*
+          sourceLabels: [__name__]
+{{- end }}
