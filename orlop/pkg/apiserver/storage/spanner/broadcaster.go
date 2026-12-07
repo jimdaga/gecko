@@ -72,6 +72,100 @@ type csRecord struct {
 	ChildPartitionsRecords []*csChildPartitionsRecord `spanner:"child_partitions_record"`
 }
 
+// checkpointKey identifies a single change-stream partition reader: the
+// broadcaster instance (the factory creates one broadcaster per resource
+// type, all reading the same change stream) plus the partition token. The
+// root partition's partitionToken is nil, which maps to the empty string.
+type checkpointKey struct {
+	broadcaster *spannerBroadcaster
+	token       string
+}
+
+// checkpointTracker aggregates the per-partition change-stream checkpoints
+// (lastTs) of all active partition readers across all broadcaster
+// instances in the process. The aggregate is the minimum (oldest)
+// checkpoint: a lagging partition pins the freshness signal until it
+// catches up or definitively exits.
+//
+// Entry lifecycle (critical for a truthful freshness signal): register on
+// readChangeStream entry, update after each query iteration, and remove
+// ONLY on definitive reader exit — partition handoff (sawChildren),
+// context cancellation, or broadcaster Close. The error-retry path
+// continues the readChangeStream loop without returning, so its deferred
+// remove never fires on retry: a stalled reader keeps its entry and the
+// minimum cannot jump forward past it (which would mask the stall).
+// Conversely, a child reader registers at cpr.StartTimestamp, which is >=
+// the parent's lastTs, so the minimum stays continuous across handoffs.
+type checkpointTracker struct {
+	mu      sync.Mutex
+	entries map[checkpointKey]time.Time
+}
+
+func (ct *checkpointTracker) register(key checkpointKey, startTs time.Time) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	ct.entries[key] = startTs
+}
+
+func (ct *checkpointTracker) update(key checkpointKey, ts time.Time) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	ct.entries[key] = ts
+}
+
+func (ct *checkpointTracker) remove(key checkpointKey) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	delete(ct.entries, key)
+}
+
+// removeAll drops every entry belonging to one broadcaster instance. The
+// deferred removes in readChangeStream already drain the instance's
+// readers on context cancellation; Close calls this after wg.Wait() so
+// the instance's entries are guaranteed gone once Close returns.
+func (ct *checkpointTracker) removeAll(broadcaster *spannerBroadcaster) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	for key := range ct.entries {
+		if key.broadcaster == broadcaster {
+			delete(ct.entries, key)
+		}
+	}
+}
+
+// oldest returns the minimum checkpoint across all active readers and
+// whether any reader is active.
+func (ct *checkpointTracker) oldest() (time.Time, bool) {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+
+	var oldest time.Time
+	first := true
+	for _, ts := range ct.entries {
+		if first || ts.Before(oldest) {
+			oldest = ts
+			first = false
+		}
+	}
+	return oldest, !first
+}
+
+// checkpoints is the process-wide tracker backing OldestActiveCheckpoint.
+// One entry exists per active change-stream partition reader.
+var checkpoints = checkpointTracker{
+	entries: make(map[checkpointKey]time.Time),
+}
+
+// OldestActiveCheckpoint returns the oldest (minimum) per-partition
+// change-stream checkpoint across all active partition readers of all
+// broadcaster instances in the process, and whether any reader is active.
+// The value advances on change-stream records (including heartbeats on an
+// idle database), so a stale return value means the watch pipeline is
+// stuck; false means no partition reader is currently active.
+func OldestActiveCheckpoint() (time.Time, bool) {
+	return checkpoints.oldest()
+}
+
 type spannerBroadcaster struct {
 	client                *spanner.Client
 	resourceType          string
@@ -174,6 +268,20 @@ func (b *spannerBroadcaster) readChangeStream(ctx context.Context, partitionToke
 	lastTs := startTs
 	resource := b.gvk.GroupVersion().String() + "/" + b.gvk.Kind
 
+	// Register this partition reader's checkpoint in the shared tracker
+	// and remove it only on definitive exit: every return path below is
+	// one (ctx.Done at loop top, ctx.Err after the query, ctx.Done inside
+	// the retry select, sawChildren handoff) and the error-retry path
+	// continues the loop without returning, so the deferred remove never
+	// fires on retry. Child readers run this same entry path, registering
+	// at cpr.StartTimestamp.
+	key := checkpointKey{broadcaster: b}
+	if partitionToken != nil {
+		key.token = *partitionToken
+	}
+	checkpoints.register(key, startTs)
+	defer checkpoints.remove(key)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -199,6 +307,7 @@ func (b *spannerBroadcaster) readChangeStream(ctx context.Context, partitionToke
 		iter := b.client.Single().Query(ctx, stmt)
 		sawChildren, err := b.processChangeRecords(ctx, iter, &lastTs)
 		iter.Stop()
+		checkpoints.update(key, lastTs)
 
 		if ctx.Err() != nil {
 			return
@@ -612,6 +721,11 @@ func (b *spannerBroadcaster) Close() error {
 	b.mu.Unlock()
 
 	b.wg.Wait()
+
+	// The deferred removes in readChangeStream already drained this
+	// instance's readers on context cancellation; removeAll guarantees the
+	// instance's entries are gone when Close returns.
+	checkpoints.removeAll(b)
 
 	return nil
 }
