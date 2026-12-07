@@ -1,0 +1,116 @@
+package main
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// keepFilterRegex is the exact metricRelabeling keep-filter regex shipped in
+// templates/podmonitoring.yaml. Prometheus relabel regexes are fully
+// anchored (compiled as ^(?s:<regex>)$ in prometheus/model/relabel), so the
+// trailing .* is required for prefix matching: a bare ^(...) alternation
+// would keep only series whose entire name is exactly one of the prefixes —
+// no real series — and drop everything in production. The filter only
+// executes inside the GMP collector, so its coverage is pinned here
+// (SCRA-03, research Pitfall 3).
+const keepFilterRegex = `^(apiserver_|gecko_|replication_|go_|process_).*`
+
+// The values-gated GMP PodMonitoring renders the collection contract for the
+// private https port: the named container port, https scheme, TLS
+// skip-verify, and the keep filter. Disabled by default (the
+// monitoring.googleapis.com/v1 CRD ships with the GMP operator — absent on
+// local/dev clusters where applying the CR would fail the install), so
+// clusters without the GMP operator are unaffected.
+func TestPodMonitoringHelm(t *testing.T) {
+	baseSets := []string{
+		"spanner.enabled=true",
+		"spanner.projectId=test-project",
+		"spanner.instanceId=test-instance",
+		"image.tag=deadbee",
+	}
+
+	enabled := helmTemplateOutput(t, wifChartPath, append(baseSets, "podMonitoring.enabled=true"), "templates/podmonitoring.yaml")
+	for _, substr := range []string{
+		"kind: PodMonitoring",
+		"monitoring.googleapis.com/v1",
+		"port: https",
+		"scheme: https",
+		"insecureSkipVerify: true",
+		"action: keep",
+		"sourceLabels: [__name__]",
+	} {
+		if !strings.Contains(enabled, substr) {
+			t.Fatalf("enabled PodMonitoring render is missing %q", substr)
+		}
+	}
+	if !strings.Contains(enabled, "wif-phase1-platform-api-server") {
+		t.Fatal("enabled PodMonitoring render is missing the release fullname")
+	}
+
+	disabled := helmTemplateOutput(t, wifChartPath, append(baseSets, "podMonitoring.enabled=false"), "templates/podmonitoring.yaml")
+	if strings.TrimSpace(disabled) != "" {
+		t.Fatalf("podMonitoring.enabled=false must render no PodMonitoring, got:\n%s", disabled)
+	}
+}
+
+// The chart pins --private-metrics-always-allow unconditionally like its
+// sibling default-on flags: the flag has a Go-side default, so a typo'd
+// values key falls back to default true and the endpoint stays scrapeable,
+// never silently off (the Phase-1 T-01-06 rationale).
+func TestPrivateMetricsAlwaysAllowHelm(t *testing.T) {
+	baseSets := []string{
+		"spanner.enabled=true",
+		"spanner.projectId=test-project",
+		"spanner.instanceId=test-instance",
+		"image.tag=deadbee",
+	}
+
+	defaultRender := helmTemplateOutput(t, wifChartPath, baseSets, "templates/deployment.yaml")
+	if !strings.Contains(defaultRender, "- --private-metrics-always-allow=true") {
+		t.Fatal("default deployment render is missing - --private-metrics-always-allow=true")
+	}
+
+	disabled := helmTemplateOutput(t, wifChartPath, append(baseSets, "privateApi.metrics.alwaysAllow=false"), "templates/deployment.yaml")
+	if !strings.Contains(disabled, "- --private-metrics-always-allow=false") {
+		t.Fatal("privateApi.metrics.alwaysAllow=false did not render - --private-metrics-always-allow=false")
+	}
+	if strings.Contains(disabled, "- --private-metrics-always-allow=true") {
+		t.Fatal("privateApi.metrics.alwaysAllow=false still renders - --private-metrics-always-allow=true")
+	}
+}
+
+// The keep-filter regex must cover every series family the private endpoint
+// serves and reject unrelated families (SCRA-03 "not dropped by metric
+// filters"). The regex-coverage assertions are plain Go and always run; the
+// render cross-check additionally pins the shipped manifest to the tested
+// constant when HELM_BIN is available.
+func TestKeepFilterRegex(t *testing.T) {
+	re := regexp.MustCompile(keepFilterRegex)
+	for _, series := range []string{
+		"apiserver_request_total",
+		"apiserver_request_duration_seconds",
+		"gecko_apiserver_requests_total",
+		"gecko_storage_changestream_oldest_checkpoint_timestamp_seconds",
+		"replication_readonly_write_rejections_total",
+		"go_goroutines",
+		"process_resident_memory_bytes",
+	} {
+		if !re.MatchString(series) {
+			t.Fatalf("keep filter regex %q drops required series %q", keepFilterRegex, series)
+		}
+	}
+	for _, decoy := range []string{
+		"kube_state_metrics_labels_total",
+		"prometheus_http_requests_total",
+	} {
+		if re.MatchString(decoy) {
+			t.Fatalf("keep filter regex %q keeps unrelated series %q", keepFilterRegex, decoy)
+		}
+	}
+
+	render := helmTemplateOutput(t, wifChartPath, []string{"podMonitoring.enabled=true"}, "templates/podmonitoring.yaml")
+	if !strings.Contains(render, "regex: "+keepFilterRegex) {
+		t.Fatal("enabled PodMonitoring render does not pin the tested keep-filter regex")
+	}
+}
