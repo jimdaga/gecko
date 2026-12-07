@@ -54,13 +54,22 @@ spec:
             - --tls-key-file=/etc/tls/tls.key
             - --public-port={{ .Values.publicApi.port }}
             - --enable-public-api={{ .Values.publicApi.enabled }}
-            - --public-api-metrics={{ .Values.publicApi.metrics.enabled }}
+            {{- if not .Values.publicApi.metrics.enabled }}
+            # Rendered only when deviating from the Go default (true): an
+            # install on an image predating the flag keeps booting, and a
+            # typo'd values key falls back to the Go default so metrics
+            # stay on, never silently off.
+            - --public-api-metrics=false
+            {{- end }}
+            {{- if or .Values.privateApi.metrics.alwaysAllow .Values.podMonitoring.enabled }}
+            # Rendered only when deviating from the Go default (false).
             # podMonitoring.enabled implies the anonymous-scrape
             # exemption: the shipped PodMonitoring scrapes without
             # credentials and cannot function behind authenticated-only
             # access, so a default install (both off) exposes nothing
             # anonymously.
-            - --private-metrics-always-allow={{ or .Values.privateApi.metrics.alwaysAllow .Values.podMonitoring.enabled }}
+            - --private-metrics-always-allow=true
+            {{- end }}
             - --enable-iam-application-writes={{ .Values.iamApplications.enabled }}
             {{- if .Values.publicApi.replicationWriteGuard.enabled }}
             - --replication-write-guard

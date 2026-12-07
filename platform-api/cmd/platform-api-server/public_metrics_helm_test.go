@@ -17,9 +17,12 @@ func TestPublicMetricsFlagHelm(t *testing.T) {
 		"image.tag=deadbee",
 	}
 
+	// The default (Go default true) renders no arg at all: installs on
+	// images predating the flag keep booting, and a typo'd values key
+	// falls back to the Go default so metrics stay on.
 	defaultRender := helmTemplateOutput(t, wifChartPath, baseSets, "templates/deployment.yaml")
-	if !strings.Contains(defaultRender, "- --public-api-metrics=true") {
-		t.Fatal("default deployment render is missing - --public-api-metrics=true")
+	if strings.Contains(defaultRender, "--public-api-metrics") {
+		t.Fatal("default deployment render must not pass --public-api-metrics (Go default true)")
 	}
 
 	disabled := helmTemplateOutput(t, wifChartPath, append(baseSets, "publicApi.metrics.enabled=false"), "templates/deployment.yaml")

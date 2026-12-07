@@ -98,10 +98,12 @@ func TestPrivateMetricsAlwaysAllowHelm(t *testing.T) {
 		"image.tag=deadbee",
 	}
 
-	// A default chart install exposes nothing anonymously.
+	// A default chart install exposes nothing anonymously and passes no
+	// arg at all: installs on images predating the flag keep booting (the
+	// Go default is false).
 	defaultRender := helmTemplateOutput(t, wifChartPath, baseSets, "templates/deployment.yaml")
-	if !strings.Contains(defaultRender, "- --private-metrics-always-allow=false") {
-		t.Fatal("default deployment render is missing - --private-metrics-always-allow=false")
+	if strings.Contains(defaultRender, "--private-metrics-always-allow") {
+		t.Fatal("default deployment render must not pass --private-metrics-always-allow (Go default false)")
 	}
 
 	// Enabling GMP collection implies the exemption: the shipped
