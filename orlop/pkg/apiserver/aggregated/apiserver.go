@@ -102,6 +102,12 @@ func New(c CompletedConfig) (*AggregatedServer, error) {
 		authzOpts.RemoteKubeConfigFileOptional = (c.AuthorizationKubeconfig == "")
 		authzOpts.AlwaysAllowPaths = []string{"/healthz", "/readyz", "/livez"}
 		authzOpts.AlwaysAllowGroups = []string{"system:masters"}
+		if c.AllowUnauthenticatedMetrics {
+			// WithAlwaysAllowPaths appends, so the health paths stay in the
+			// list. This bypasses authorization only; the request still
+			// authenticates as system:anonymous.
+			authzOpts.WithAlwaysAllowPaths("/metrics")
+		}
 
 		if err := authzOpts.ApplyTo(&serverConfig.Authorization); err != nil {
 			return nil, fmt.Errorf("failed to apply authorization options: %w", err)

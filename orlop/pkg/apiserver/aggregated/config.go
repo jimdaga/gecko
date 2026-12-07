@@ -52,6 +52,14 @@ type Config struct {
 	// Intended for testing and standalone development mode.
 	DisableAuth bool
 
+	// AllowUnauthenticatedMetrics adds /metrics to the delegated
+	// authorization always-allow paths so unauthenticated scrapers (e.g. the
+	// GMP collector) can read the metrics endpoint. Authentication still
+	// applies — anonymous authentication must remain enabled (the
+	// kube-apiserver default) — and authorization for every other path is
+	// unchanged.
+	AllowUnauthenticatedMetrics bool
+
 	// HealthCheckers are additional health checks registered with /healthz, /livez, /readyz.
 	HealthCheckers []healthz.HealthChecker
 

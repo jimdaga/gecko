@@ -34,15 +34,16 @@ type Server struct {
 // PrivateAPIOptions holds configuration for the private API server.
 // The private API always uses GenericAPIServer (aggregated mode).
 type PrivateAPIOptions struct {
-	Port                     int
-	Resources                []ResourceInfo
-	Scheme                   *runtime.Scheme
-	Prefix                   string // Optional: prefix for private labels/annotations/conditions filtered during conversion (defaults to conversion.DefaultPrivatePrefix)
-	TLSCertFile              string // TLS certificate file (auto-generated if empty)
-	TLSKeyFile               string // TLS private key file (auto-generated if empty)
-	AuthenticationKubeconfig string // Kubeconfig for delegated authn (in-cluster if empty)
-	AuthorizationKubeconfig  string // Kubeconfig for delegated authz (in-cluster if empty)
-	DisableAuth              bool   // Disable authn/authz (for testing/local dev)
+	Port                        int
+	Resources                   []ResourceInfo
+	Scheme                      *runtime.Scheme
+	Prefix                      string // Optional: prefix for private labels/annotations/conditions filtered during conversion (defaults to conversion.DefaultPrivatePrefix)
+	TLSCertFile                 string // TLS certificate file (auto-generated if empty)
+	TLSKeyFile                  string // TLS private key file (auto-generated if empty)
+	AuthenticationKubeconfig    string // Kubeconfig for delegated authn (in-cluster if empty)
+	AuthorizationKubeconfig     string // Kubeconfig for delegated authz (in-cluster if empty)
+	DisableAuth                 bool   // Disable authn/authz (for testing/local dev)
+	AllowUnauthenticatedMetrics bool   // Add /metrics to the authorization always-allow paths (authentication still applies; anonymous authn must stay enabled)
 }
 
 // PublicAPIOptions holds configuration for the public API server.
@@ -130,18 +131,19 @@ func New(opts Options) (*Server, error) {
 	}
 
 	aggCfg := aggregated.Config{
-		Scheme:                   opts.Private.Scheme,
-		Resources:                opts.Private.Resources,
-		StorageFactory:           sharedFactory,
-		BindAddress:              opts.Address,
-		BindPort:                 opts.Private.Port,
-		CertFile:                 opts.Private.TLSCertFile,
-		KeyFile:                  opts.Private.TLSKeyFile,
-		AuthenticationKubeconfig: opts.Private.AuthenticationKubeconfig,
-		AuthorizationKubeconfig:  opts.Private.AuthorizationKubeconfig,
-		DisableAuth:              opts.Private.DisableAuth,
-		HealthCheckers:           healthCheckers,
-		Logger:                   logger,
+		Scheme:                      opts.Private.Scheme,
+		Resources:                   opts.Private.Resources,
+		StorageFactory:              sharedFactory,
+		BindAddress:                 opts.Address,
+		BindPort:                    opts.Private.Port,
+		CertFile:                    opts.Private.TLSCertFile,
+		KeyFile:                     opts.Private.TLSKeyFile,
+		AuthenticationKubeconfig:    opts.Private.AuthenticationKubeconfig,
+		AuthorizationKubeconfig:     opts.Private.AuthorizationKubeconfig,
+		DisableAuth:                 opts.Private.DisableAuth,
+		AllowUnauthenticatedMetrics: opts.Private.AllowUnauthenticatedMetrics,
+		HealthCheckers:              healthCheckers,
+		Logger:                      logger,
 	}
 
 	completedCfg, err := aggCfg.Complete()
