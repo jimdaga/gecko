@@ -56,13 +56,22 @@ privateApi:
     # Unauthenticated /metrics scrape exemption on the private 8443 port:
     # /metrics joins the delegated authorization always-allow paths while
     # anonymous authentication stays enabled and is load-bearing for the
-    # scrape. The exposure is bounded operational series (apiserver_*,
-    # gecko_*, replication_*, go_*, process_*) on a cluster-internal port.
-    # A token-based RBAC scrape alternative (PodMonitoring Bearer
+    # scrape. The endpoint serves the full component-base legacyregistry
+    # exposition: apiserver_*, gecko_*, replication_*, workqueue_*, go_*,
+    # process_*, the authn/authz filter series (authentication_attempts,
+    # authorization_attempts_total, authenticated_user_requests with
+    # library-compressed usernames, and their duration histograms), and
+    # other registered families. Any in-cluster pod can read it: the
+    # private port binds 0.0.0.0:8443 behind a ClusterIP Service and the
+    # chart ships no NetworkPolicy. The GMP metricRelabeling keep filter
+    # bounds only what the collector stores, not what the endpoint
+    # exposes. Risk accepted as cluster-internal operational telemetry: a
+    # token-based RBAC scrape alternative (PodMonitoring Bearer
     # authorization + nonResourceURLs ClusterRole + collector secret-read
     # Role) was evaluated and rejected for its higher operational cost at
     # equivalent observability. This value is the deployment-config kill
-    # switch rendered as the --private-metrics-always-allow arg.
+    # switch rendered as the --private-metrics-always-allow arg; setting
+    # it false restores authenticated-scrape-only access.
     alwaysAllow: true
 
 iamApplications:
