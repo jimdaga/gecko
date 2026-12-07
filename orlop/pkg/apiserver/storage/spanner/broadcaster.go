@@ -305,7 +305,7 @@ func (b *spannerBroadcaster) readChangeStream(ctx context.Context, partitionToke
 		}
 
 		iter := b.client.Single().Query(ctx, stmt)
-		sawChildren, err := b.processChangeRecords(ctx, iter, &lastTs)
+		sawChildren, err := b.processChangeRecords(ctx, iter, &lastTs, key)
 		iter.Stop()
 		checkpoints.update(key, lastTs)
 
@@ -344,7 +344,14 @@ func (b *spannerBroadcaster) readChangeStream(ctx context.Context, partitionToke
 // It returns sawChildren=true when at least one ChildPartitionsRecord was
 // present, signaling that this partition has been split/merged and the
 // caller should exit.
-func (b *spannerBroadcaster) processChangeRecords(ctx context.Context, iter *spanner.RowIterator, lastTs *time.Time) (sawChildren bool, err error) {
+//
+// The tracker is updated per record batch (per row), not only when this
+// function returns: a change-stream query with no end timestamp stays open
+// streaming records — heartbeat records keep an idle partition's stream
+// alive — so a post-return-only update would leave the tracker pinned at
+// the reader's start timestamp for the whole life of a long-lived
+// partition, reporting a false stale checkpoint.
+func (b *spannerBroadcaster) processChangeRecords(ctx context.Context, iter *spanner.RowIterator, lastTs *time.Time, key checkpointKey) (sawChildren bool, err error) {
 	for {
 		row, err := iter.Next()
 		if errors.Is(err, iterator.Done) {
@@ -381,6 +388,7 @@ func (b *spannerBroadcaster) processChangeRecords(ctx context.Context, iter *spa
 				sawChildren = true
 			}
 		}
+		checkpoints.update(key, *lastTs)
 	}
 }
 
