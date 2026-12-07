@@ -31,6 +31,7 @@ import (
 	"github.com/openshift-online/gecko/platform-api/pkg/featureflags"
 	"github.com/openshift-online/gecko/platform-api/pkg/publicmetrics"
 	"github.com/openshift-online/gecko/platform-api/pkg/replicationguard"
+	"github.com/openshift-online/gecko/platform-api/pkg/storagemetrics"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
@@ -161,6 +162,16 @@ func main() {
 
 		log.Printf("Connected to Spanner: %s", spannerDB)
 		storageFactory = factory
+
+		// Register the changestream checkpoint gauge only when the Spanner
+		// backend is selected; a memory/Postgres deployment would otherwise
+		// export a stale gecko_storage_* series. Only the private Kubernetes
+		// API port serves this registry at /metrics (the public router has
+		// none), so the changestream freshness gauge is scrapeable only on
+		// the private port. Backend selection is the gate — no separate CLI
+		// flag, mirroring the replication write guard's disabled-deployment
+		// rationale.
+		storagemetrics.Register(spannerbackend.OldestActiveCheckpoint)
 	} else if dbHost := os.Getenv("DB_HOST"); dbHost != "" {
 		dbPort := os.Getenv("DB_PORT")
 		if dbPort == "" {
