@@ -54,6 +54,10 @@ spec:
             - --tls-key-file=/etc/tls/tls.key
             - --public-port={{ .Values.publicApi.port }}
             - --enable-public-api={{ .Values.publicApi.enabled }}
+            {{- $metricsFlagsDeviate := or (not .Values.publicApi.metrics.enabled) (or .Values.privateApi.metrics.alwaysAllow .Values.podMonitoring.enabled) }}
+            {{- if and $metricsFlagsDeviate (eq .Values.image.tag "0ea5e7c") }}
+            {{- fail "publicApi.metrics.enabled=false, privateApi.metrics.alwaysAllow, or podMonitoring.enabled require an image built with the metrics flags; the pinned default image (0ea5e7c) predates them and the server would exit on an unknown flag. Override image.tag with a compatible build." }}
+            {{- end }}
             {{- if not .Values.publicApi.metrics.enabled }}
             # Rendered only when deviating from the Go default (true): an
             # install on an image predating the flag keeps booting, and a

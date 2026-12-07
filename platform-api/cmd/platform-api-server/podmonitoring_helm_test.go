@@ -174,3 +174,62 @@ func TestKeepFilterRegex(t *testing.T) {
 		t.Fatal("enabled PodMonitoring render does not pin the tested keep-filter regex")
 	}
 }
+
+// TestMetricsFlagsRequireCompatibleImage pins the chart's image-compat
+// gate: opting into either metrics flag while keeping the pinned default
+// image (0ea5e7c, which predates the flags) must fail the render loudly
+// instead of crashlooping the server on an unknown flag, while the same
+// opt-in with an image override renders fine.
+func TestMetricsFlagsRequireCompatibleImage(t *testing.T) {
+	helm := os.Getenv("HELM_BIN")
+	if helm == "" {
+		t.Skip("set HELM_BIN to run the local Helm packaging integration check")
+	}
+	base := []string{
+		"spanner.enabled=true",
+		"spanner.projectId=test-project",
+		"spanner.instanceId=test-instance",
+		// Deliberately NO image.tag override: the pinned default applies.
+	}
+	runHelm := func(sets []string) (string, error) {
+		args := []string{"template", "wif-phase1", wifChartPath,
+			"--set", "gateway.enabled=false",
+			"--set", "esp.enabled=false",
+			"--set", "publicApi.bindAddress=0.0.0.0",
+		}
+		for _, set := range sets {
+			args = append(args, "--set", set)
+		}
+		out, err := exec.CommandContext(t.Context(), helm, args...).CombinedOutput()
+		return string(out), err
+	}
+
+	for _, tc := range []struct {
+		name string
+		sets []string
+	}{
+		{"podMonitoring on default image", []string{"podMonitoring.enabled=true"}},
+		{"alwaysAllow on default image", []string{"privateApi.metrics.alwaysAllow=true"}},
+		{"public metrics disabled on default image", []string{"publicApi.metrics.enabled=false"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output, err := runHelm(append(base, tc.sets...))
+			if err == nil {
+				t.Fatalf("render succeeded on the pinned default image; want a loud failure:\n%s", output)
+			}
+			if !strings.Contains(output, "require an image built with the metrics flags") {
+				t.Fatalf("render failed without the image-compat message:\n%s", output)
+			}
+		})
+	}
+
+	t.Run("override renders fine", func(t *testing.T) {
+		output, err := runHelm(append(base, "podMonitoring.enabled=true", "image.tag=deadbee"))
+		if err != nil {
+			t.Fatalf("render with image override failed: %v:\n%s", err, output)
+		}
+		if !strings.Contains(output, "- --private-metrics-always-allow=true") {
+			t.Fatal("override render missing - --private-metrics-always-allow=true")
+		}
+	})
+}
