@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +136,25 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 		response.Body.Close()
 	}
 
+	// Scrape helper for the private endpoint. The private surface
+	// auto-generates a self-signed loopback cert, so the scrape skips TLS
+	// verification (the orlop e2e suite pattern); DisableAuth above makes
+	// the anonymous scrape succeed.
+	insecureClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+	}
+	t.Cleanup(insecureClient.CloseIdleConnections)
+	privateMetricsURL := fmt.Sprintf("https://127.0.0.1:%d/metrics", privatePort)
+	// Baseline before the preflight: the before/after comparison proves
+	// THIS test's preflight incremented the series, not that a series
+	// merely exists.
+	baseline := scrapePrivateMetrics(t, insecureClient, privateMetricsURL)
+	counterFamily := "gecko_apiserver_requests_total"
+	histogramCountFamily := "gecko_apiserver_request_duration_seconds_count"
+	baselineCounter := preflightSeriesSampleValue(t, baseline, counterFamily)
+	baselineHistogram := preflightSeriesSampleValue(t, baseline, histogramCountFamily)
+
 	// Fire a CORS preflight against a public route: go-chi/cors
 	// short-circuits OPTIONS preflights, and the metrics middleware runs
 	// ahead of CORS, so the preflight must still be counted (as an
@@ -158,49 +178,7 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 		t.Fatalf("OPTIONS preflight = %d, want %d (CORS short-circuit)", preflightResponse.StatusCode, http.StatusOK)
 	}
 
-	// Scrape the private endpoint. The private surface auto-generates a
-	// self-signed loopback cert, so the scrape skips TLS verification (the
-	// orlop e2e suite pattern); DisableAuth above makes the anonymous scrape
-	// succeed.
-	insecureClient := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-	}
-	t.Cleanup(insecureClient.CloseIdleConnections)
-	privateMetricsURL := fmt.Sprintf("https://127.0.0.1:%d/metrics", privatePort)
-	scrapeRequest, err := http.NewRequestWithContext(context.Background(), http.MethodGet, privateMetricsURL, nil)
-	if err != nil {
-		t.Fatalf("create scrape request: %v", err)
-	}
-	response, err := insecureClient.Do(scrapeRequest)
-	if err != nil {
-		t.Fatalf("GET %s: %v", privateMetricsURL, err)
-	}
-	body, err := io.ReadAll(response.Body)
-	response.Body.Close()
-	if err != nil {
-		t.Fatalf("read metrics body: %v", err)
-	}
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("GET %s = %d, want %d", privateMetricsURL, response.StatusCode, http.StatusOK)
-	}
-	exposition := string(body)
-	// assertSeries proves the counter/histogram series for the exact
-	// (method, path, code) combination exists in the exposition — label
-	// order in the text format is an implementation detail, so match the
-	// three labels within a single metric line.
-	assertSeries := func(family, method, path, code string) {
-		for _, line := range strings.Split(exposition, "\n") {
-			if strings.HasPrefix(line, family+"{") &&
-				strings.Contains(line, `method="`+method+`"`) &&
-				strings.Contains(line, `path="`+path+`"`) &&
-				strings.Contains(line, `code="`+code+`"`) {
-				return
-			}
-		}
-		t.Errorf("private /metrics exposition missing %s series for method=%s path=%s code=%s",
-			family, method, path, code)
-	}
+	exposition := scrapePrivateMetrics(t, insecureClient, privateMetricsURL)
 	for _, want := range []string{
 		"gecko_apiserver_requests_total{",
 		`path="` + apiPrefix + `/channels"`,
@@ -214,9 +192,14 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 		}
 	}
 	// The CORS preflight must be counted as a single OPTIONS/other/200
-	// series in BOTH the counter and the duration histogram.
-	assertSeries("gecko_apiserver_requests_total", http.MethodOptions, "/other", "200")
-	assertSeries("gecko_apiserver_request_duration_seconds_count", http.MethodOptions, "/other", "200")
+	// sample in BOTH the request counter and the duration histogram: the
+	// exact before/after delta proves this preflight produced the sample.
+	if got := preflightSeriesSampleValue(t, exposition, counterFamily); got != baselineCounter+1 {
+		t.Errorf("preflight counter delta = %v, want 1 (requests_total method=OPTIONS path=/other code=200)", got-baselineCounter)
+	}
+	if got := preflightSeriesSampleValue(t, exposition, histogramCountFamily); got != baselineHistogram+1 {
+		t.Errorf("preflight histogram sample delta = %v, want 1 (duration_seconds_count method=OPTIONS path=/other code=200)", got-baselineHistogram)
+	}
 
 	// The public router must not serve /metrics (APIS-05, public half).
 	// The probe carries the ESPv2 identity header so the response reflects
@@ -237,4 +220,53 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 		t.Errorf("GET public /metrics = %d, want 404/405 (authenticated probe: the route must not exist, not an authn rejection)",
 			publicMetricsResponse.StatusCode)
 	}
+}
+
+// scrapePrivateMetrics fetches the private /metrics exposition. The private
+// surface auto-generates a self-signed loopback cert, so the scrape skips
+// TLS verification (the orlop e2e suite pattern); the test server's
+// DisableAuth makes the anonymous scrape succeed.
+func scrapePrivateMetrics(t *testing.T, client *http.Client, url string) string {
+	t.Helper()
+	scrapeRequest, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("create scrape request: %v", err)
+	}
+	response, err := client.Do(scrapeRequest)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatalf("read metrics body: %v", err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d, want %d", url, response.StatusCode, http.StatusOK)
+	}
+	return string(body)
+}
+
+// preflightSeriesSampleValue returns the sample value of the family's
+// series for the CORS-preflight label combination (method=OPTIONS,
+// path=/other, code=200) — label order in the text format is an
+// implementation detail, so match the three labels within a single metric
+// line and parse the trailing value. A missing series reads as 0.
+func preflightSeriesSampleValue(t *testing.T, exposition, family string) float64 {
+	t.Helper()
+	for _, line := range strings.Split(exposition, "\n") {
+		if !strings.HasPrefix(line, family+"{") ||
+			!strings.Contains(line, `method="OPTIONS"`) ||
+			!strings.Contains(line, `path="/other"`) ||
+			!strings.Contains(line, `code="200"`) {
+			continue
+		}
+		fields := strings.Fields(line)
+		value, err := strconv.ParseFloat(fields[len(fields)-1], 64)
+		if err != nil {
+			t.Fatalf("parse %s sample value %q: %v", family, fields[len(fields)-1], err)
+		}
+		return value
+	}
+	return 0
 }
