@@ -133,7 +133,11 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 	}
 	t.Cleanup(insecureClient.CloseIdleConnections)
 	privateMetricsURL := fmt.Sprintf("https://127.0.0.1:%d/metrics", privatePort)
-	response, err := insecureClient.Get(privateMetricsURL)
+	scrapeRequest, err := http.NewRequestWithContext(context.Background(), http.MethodGet, privateMetricsURL, nil)
+	if err != nil {
+		t.Fatalf("create scrape request: %v", err)
+	}
+	response, err := insecureClient.Do(scrapeRequest)
 	if err != nil {
 		t.Fatalf("GET %s: %v", privateMetricsURL, err)
 	}
@@ -160,7 +164,11 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 	}
 
 	// The public router must not serve /metrics (APIS-05, public half).
-	publicMetricsResponse, err := client.Get(baseURL + "/metrics")
+	publicMetricsRequest, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/metrics", nil)
+	if err != nil {
+		t.Fatalf("create public /metrics request: %v", err)
+	}
+	publicMetricsResponse, err := client.Do(publicMetricsRequest)
 	if err != nil {
 		t.Fatalf("GET public /metrics: %v", err)
 	}
