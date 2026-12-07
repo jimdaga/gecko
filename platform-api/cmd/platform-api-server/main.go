@@ -57,6 +57,7 @@ func main() {
 		migrateOnly          bool
 		allowIAMApplications bool
 		publicAPIMetrics     bool
+		allowUnauthMetrics   bool
 	)
 
 	flag.StringVar(&address, "address", "0.0.0.0", "address to bind to")
@@ -78,6 +79,7 @@ func main() {
 	flag.BoolVar(&migrateOnly, "migrate-only", false, "run Spanner DDL migrations and exit (for PreSync Jobs)")
 	flag.BoolVar(&allowIAMApplications, "enable-iam-application-writes", false, "allow new IAM application assertions after compatible API and controllers are deployed")
 	flag.BoolVar(&publicAPIMetrics, "public-api-metrics", true, "record public API golden-signal metrics (served on the private metrics endpoint)")
+	flag.BoolVar(&allowUnauthMetrics, "private-metrics-always-allow", true, "allow unauthenticated scrapes of the private /metrics endpoint by adding it to the authorization always-allow paths (served only on the private port; kill switch for scrape collection)")
 	flag.Parse()
 
 	logger := stdr.New(nil)
@@ -278,6 +280,11 @@ func main() {
 			AuthenticationKubeconfig: authnKubeconfig,
 			AuthorizationKubeconfig:  authzKubeconfig,
 			DisableAuth:              disableAuth,
+			// Kill switch for the anonymous private /metrics scrape (D-07):
+			// appends /metrics to the delegated authorization always-allow
+			// paths. Authentication still applies; anonymous authentication
+			// must stay enabled for scrapes to succeed.
+			AllowUnauthenticatedMetrics: allowUnauthMetrics,
 		},
 		Public: apiserver.PublicAPIOptions{
 			Enable:    enablePublic,
