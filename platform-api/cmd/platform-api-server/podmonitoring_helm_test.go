@@ -98,17 +98,31 @@ func TestPrivateMetricsAlwaysAllowHelm(t *testing.T) {
 		"image.tag=deadbee",
 	}
 
+	// A default chart install exposes nothing anonymously.
 	defaultRender := helmTemplateOutput(t, wifChartPath, baseSets, "templates/deployment.yaml")
-	if !strings.Contains(defaultRender, "- --private-metrics-always-allow=true") {
-		t.Fatal("default deployment render is missing - --private-metrics-always-allow=true")
+	if !strings.Contains(defaultRender, "- --private-metrics-always-allow=false") {
+		t.Fatal("default deployment render is missing - --private-metrics-always-allow=false")
 	}
 
-	disabled := helmTemplateOutput(t, wifChartPath, append(baseSets, "privateApi.metrics.alwaysAllow=false"), "templates/deployment.yaml")
-	if !strings.Contains(disabled, "- --private-metrics-always-allow=false") {
-		t.Fatal("privateApi.metrics.alwaysAllow=false did not render - --private-metrics-always-allow=false")
+	// Enabling GMP collection implies the exemption: the shipped
+	// PodMonitoring scrapes without credentials and cannot function
+	// behind authenticated-only access.
+	withCollection := helmTemplateOutput(t, wifChartPath, append(baseSets, "podMonitoring.enabled=true"), "templates/deployment.yaml")
+	if !strings.Contains(withCollection, "- --private-metrics-always-allow=true") {
+		t.Fatal("podMonitoring.enabled=true did not render - --private-metrics-always-allow=true")
 	}
-	if strings.Contains(disabled, "- --private-metrics-always-allow=true") {
-		t.Fatal("privateApi.metrics.alwaysAllow=false still renders - --private-metrics-always-allow=true")
+
+	// Explicit opt-in still works without collection.
+	explicit := helmTemplateOutput(t, wifChartPath, append(baseSets, "privateApi.metrics.alwaysAllow=true"), "templates/deployment.yaml")
+	if !strings.Contains(explicit, "- --private-metrics-always-allow=true") {
+		t.Fatal("privateApi.metrics.alwaysAllow=true did not render - --private-metrics-always-allow=true")
+	}
+
+	// Collection wins over an explicit false: enabling PodMonitoring with
+	// alwaysAllow=false would deploy a collector that cannot scrape.
+	collectionWins := helmTemplateOutput(t, wifChartPath, append(baseSets, "podMonitoring.enabled=true", "privateApi.metrics.alwaysAllow=false"), "templates/deployment.yaml")
+	if !strings.Contains(collectionWins, "- --private-metrics-always-allow=true") {
+		t.Fatal("podMonitoring.enabled=true with alwaysAllow=false did not render - --private-metrics-always-allow=true")
 	}
 }
 

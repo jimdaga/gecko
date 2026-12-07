@@ -69,10 +69,16 @@ privateApi:
     # token-based RBAC scrape alternative (PodMonitoring Bearer
     # authorization + nonResourceURLs ClusterRole + collector secret-read
     # Role) was evaluated and rejected for its higher operational cost at
-    # equivalent observability. This value is the deployment-config kill
-    # switch rendered as the --private-metrics-always-allow arg; setting
-    # it false restores authenticated-scrape-only access.
-    alwaysAllow: true
+    # equivalent observability.
+    #
+    # Opt-in: a default chart install exposes nothing anonymously. The
+    # exemption turns on when GMP collection is enabled
+    # (podMonitoring.enabled — the regional deployment path; the shipped
+    # PodMonitoring scrapes without credentials and cannot function
+    # behind authenticated-only access) or when this is set true
+    # explicitly. Regional kill switch: disable podMonitoring (this value
+    # staying false).
+    alwaysAllow: false
 
 iamApplications:
   # Enable only after ALL API replicas and dependent controllers understand IAM
@@ -150,7 +156,9 @@ podMonitoring:
   # scraping the private /metrics endpoint. The CRD ships with the GMP
   # operator — present on region clusters, absent on local/dev clusters
   # where applying the CR would fail the install. Region overlays enable
-  # this.
+  # this. Enabling it also turns on the anonymous /metrics exemption
+  # (privateApi.metrics.alwaysAllow is implied): the shipped
+  # PodMonitoring scrapes without credentials.
   enabled: false
   # Scrape interval (GMP minimum is 5s; 30s is the documented default).
   interval: 30s

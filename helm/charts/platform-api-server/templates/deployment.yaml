@@ -55,7 +55,12 @@ spec:
             - --public-port={{ .Values.publicApi.port }}
             - --enable-public-api={{ .Values.publicApi.enabled }}
             - --public-api-metrics={{ .Values.publicApi.metrics.enabled }}
-            - --private-metrics-always-allow={{ .Values.privateApi.metrics.alwaysAllow }}
+            # podMonitoring.enabled implies the anonymous-scrape
+            # exemption: the shipped PodMonitoring scrapes without
+            # credentials and cannot function behind authenticated-only
+            # access, so a default install (both off) exposes nothing
+            # anonymously.
+            - --private-metrics-always-allow={{ or .Values.privateApi.metrics.alwaysAllow .Values.podMonitoring.enabled }}
             - --enable-iam-application-writes={{ .Values.iamApplications.enabled }}
             {{- if .Values.publicApi.replicationWriteGuard.enabled }}
             - --replication-write-guard
