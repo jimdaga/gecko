@@ -79,6 +79,38 @@ func TestMetricsAnonymousScrapeAllowed(t *testing.T) {
 	if resourceResp.StatusCode >= 200 && resourceResp.StatusCode < 300 {
 		t.Errorf("anonymous GET %s = %d, want a status outside 200-299", resourcePath, resourceResp.StatusCode)
 	}
+
+	// Regression guard for the read-only endpoint: the generic API server
+	// installs the reset-capable handler at /metrics when profiling is
+	// enabled (its default), whose DELETE method resets registered
+	// metrics. The authorization-exempt endpoint must serve scraping
+	// only — an anonymous DELETE must be rejected and leave the
+	// exposition intact.
+	deleteResp, err := doRequest(env.client, http.MethodDelete, env.url("/metrics"), nil)
+	if err != nil {
+		t.Fatalf("anonymous DELETE /metrics failed: %v", err)
+	}
+	deleteResp.Body.Close()
+	if deleteResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("anonymous DELETE /metrics = %d, want %d (read-only endpoint)", deleteResp.StatusCode, http.StatusMethodNotAllowed)
+	}
+	afterDelete, err := env.client.Get(env.url("/metrics"))
+	if err != nil {
+		t.Fatalf("anonymous GET /metrics after DELETE failed: %v", err)
+	}
+	afterBody, err := io.ReadAll(afterDelete.Body)
+	afterDelete.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics body after DELETE: %v", err)
+	}
+	if afterDelete.StatusCode != http.StatusOK {
+		t.Fatalf("anonymous GET /metrics after DELETE = %d, want %d", afterDelete.StatusCode, http.StatusOK)
+	}
+	for _, want := range []string{"go_goroutines", "process_resident_memory_bytes"} {
+		if !strings.Contains(string(afterBody), want) {
+			t.Errorf("/metrics exposition after DELETE missing %q (metrics must not be reset)", want)
+		}
+	}
 }
 
 // TestMetricsAnonymousScrapeDisabled pins the gate: without the new field

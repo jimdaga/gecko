@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apiserver/pkg/util/compatibility"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	basecompatibility "k8s.io/component-base/compatibility"
+	"k8s.io/component-base/metrics/legacyregistry"
 
 	"sigs.k8s.io/yaml"
 )
@@ -34,6 +36,23 @@ import (
 // AggregatedServer wraps a GenericAPIServer to serve aggregated API resources.
 type AggregatedServer struct {
 	GenericAPIServer *genericapiserver.GenericAPIServer
+}
+
+// readOnlyMetricsHandler serves the legacyregistry exposition for GET (and
+// HEAD) requests only. The handler installed by the generic API server
+// responds to DELETE by resetting registered metrics when profiling is
+// enabled; an authorization-exempt endpoint must not allow anonymous
+// resets.
+func readOnlyMetricsHandler() http.Handler {
+	inner := legacyregistry.Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			inner.ServeHTTP(w, r)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
 }
 
 // PreparedAggregatedServer is a server that has been prepared to run.
@@ -133,6 +152,18 @@ func New(c CompletedConfig) (*AggregatedServer, error) {
 	genericServer, err := completedServerConfig.New("gecko-aggregated", genericapiserver.NewEmptyDelegate())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create generic API server: %w", err)
+	}
+
+	if c.AllowUnauthenticatedMetrics {
+		// The generic API server installs the reset-capable metrics
+		// handler at /metrics when profiling is enabled (its default:
+		// config.Complete installs routes.MetricsWithReset, whose DELETE
+		// method resets registered metrics). The authorization exemption
+		// above makes /metrics reachable anonymously, and an
+		// unauthenticated caller must never be able to distort process
+		// metrics: replace the route with a read-only exposition handler.
+		genericServer.Handler.NonGoRestfulMux.Unregister("/metrics")
+		genericServer.Handler.NonGoRestfulMux.Handle("/metrics", readOnlyMetricsHandler())
 	}
 
 	// Group resources by API group and version.
