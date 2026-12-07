@@ -45,6 +45,11 @@ publicApi:
     # resources the public API serves: the guard resolves these against the
     # public registry and fails startup on an unknown (e.g. private-only) type.
     replicate: roles.gcp.managed.openshift.io,rolebindings.gcp.managed.openshift.io
+  metrics:
+    # Public API golden-signal metrics (request count, latency, in-flight),
+    # recorded by the server and served only on the private /metrics
+    # endpoint. Kill switch for the gecko_apiserver_* series.
+    enabled: true
 
 iamApplications:
   # Enable only after ALL API replicas and dependent controllers understand IAM

@@ -54,6 +54,7 @@ spec:
             - --tls-key-file=/etc/tls/tls.key
             - --public-port={{ .Values.publicApi.port }}
             - --enable-public-api={{ .Values.publicApi.enabled }}
+            - --public-api-metrics={{ .Values.publicApi.metrics.enabled }}
             - --enable-iam-application-writes={{ .Values.iamApplications.enabled }}
             {{- if .Values.publicApi.replicationWriteGuard.enabled }}
             - --replication-write-guard
