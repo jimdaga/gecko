@@ -146,16 +146,26 @@ func registerHealthEndpoints(r chi.Router, check healthChecker) {
 // setupConvertingRouter configures the HTTP router with converting handlers for public API.
 // publicRegistry defines the public API types and schemas.
 // privateRegistry provides the shared storage backend.
-func setupConvertingRouter(publicRegistry *ResourceRegistry, privateRegistry *ResourceRegistry, converter *conversion.Converter, privateScheme *runtime.Scheme, corsOrigins []string, customMiddleware []func(http.Handler) http.Handler, check healthChecker) (chi.Router, error) {
+func setupConvertingRouter(publicRegistry *ResourceRegistry, privateRegistry *ResourceRegistry, converter *conversion.Converter, privateScheme *runtime.Scheme, corsOrigins []string, customMiddleware []func(http.Handler) http.Handler, factoryMiddleware []func(http.Handler) http.Handler, check healthChecker) (chi.Router, error) {
 	r := chi.NewRouter()
 	logger := publicRegistry.logger
 
-	// Add CORS middleware
+	// Middleware from the static Public.Middleware slot (e.g. the
+	// golden-signal metrics middleware) runs before CORS so
+	// CORS-short-circuited preflight requests are still observed by it.
+	for _, mw := range customMiddleware {
+		r.Use(mw)
+	}
+
+	// CORS runs ahead of the middleware-factory chain (authentication,
+	// authorization) so preflight handling is unchanged: browsers send
+	// preflights without credentials and they must not be rejected by
+	// authn before CORS can answer them.
 	r.Use(middleware.CORS(middleware.CORSOptions{
 		AllowedOrigins: corsOrigins,
 	}))
 
-	for _, mw := range customMiddleware {
+	for _, mw := range factoryMiddleware {
 		r.Use(mw)
 	}
 

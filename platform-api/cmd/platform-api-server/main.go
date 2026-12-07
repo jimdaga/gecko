@@ -303,10 +303,11 @@ func main() {
 			Port:      publicPort,
 			Resources: publicResources,
 			Scheme:    getPublicScheme(),
-			// The static Middleware slot runs ahead of the MiddlewareFactory
-			// output — orlop appends factory middleware after the static
-			// slice — so the golden-signal metrics middleware sees requests
-			// before authentication and 401/403/429 responses are counted
+			// The static Middleware slot runs before CORS, and orlop
+			// appends the MiddlewareFactory output (authn, guard, authz)
+			// after CORS — so the golden-signal metrics middleware sees
+			// every request, including CORS-short-circuited preflights,
+			// before authentication, and 401/403/429 responses are counted
 			// under the correct resource bucket (D-03). Gated by
 			// --public-api-metrics (D-07); when the public API itself is
 			// disabled the public server is not built and no metrics flow.

@@ -39,13 +39,24 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 	publicResources := getPublicResources()
 	logger := logr.Discard()
 
+	// Mirror the production composition: the metrics middleware rides the
+	// static Public.Middleware slot (ahead of CORS after the router
+	// reorder), and authn rides the MiddlewareFactory output (after CORS)
+	// — so CORS-short-circuited preflights are counted by metrics but
+	// never reach authn, exactly as in the real server.
 	middleware := []func(http.Handler) http.Handler{
 		publicmetrics.Middleware(publicmetrics.Config{Resources: publicResources}),
-		authn.Middleware(authn.Config{}),
+	}
+	authnFactory := func(_ apiserver.StorageFactory, _ *runtime.Scheme, _ <-chan struct{}) ([]func(http.Handler) http.Handler, error) {
+		return []func(http.Handler) http.Handler{authn.Middleware(authn.Config{})}, nil
 	}
 
 	server, err := apiserver.New(apiserver.Options{
 		Address: "127.0.0.1",
+		// A real CORS origin set exercises the production middleware
+		// order: custom middleware (metrics) before CORS, so
+		// CORS-short-circuited preflights are still counted.
+		CORSOrigins: []string{"https://preflight-test.example.com"},
 		Private: apiserver.PrivateAPIOptions{
 			Port:      privatePort,
 			Scheme:    getPrivateScheme(),
@@ -55,12 +66,13 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 			DisableAuth: true,
 		},
 		Public: apiserver.PublicAPIOptions{
-			Enable:     true,
-			Address:    "127.0.0.1",
-			Port:       publicPort,
-			Scheme:     getPublicScheme(),
-			Resources:  publicResources,
-			Middleware: middleware,
+			Enable:            true,
+			Address:           "127.0.0.1",
+			Port:              publicPort,
+			Scheme:            getPublicScheme(),
+			Resources:         publicResources,
+			Middleware:        middleware,
+			MiddlewareFactory: authnFactory,
 		},
 		StorageFactory: func(resourceType string, scheme *runtime.Scheme, gvk runtimeschema.GroupVersionKind) (storage.ResourceStore, error) {
 			return memory.NewMemoryStore(resourceType, scheme, gvk), nil
@@ -123,6 +135,29 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 		response.Body.Close()
 	}
 
+	// Fire a CORS preflight against a public route: go-chi/cors
+	// short-circuits OPTIONS preflights, and the metrics middleware runs
+	// ahead of CORS, so the preflight must still be counted (as an
+	// OPTIONS request under the /other bucket — chi's route Find matches
+	// no registered method for OPTIONS).
+	preflight, err := http.NewRequestWithContext(context.Background(), http.MethodOptions, baseURL+apiPrefix+"/channels", nil)
+	if err != nil {
+		t.Fatalf("create preflight request: %v", err)
+	}
+	preflight.Header.Set("Origin", "https://preflight-test.example.com")
+	preflight.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	preflightResponse, err := client.Do(preflight)
+	if err != nil {
+		t.Fatalf("OPTIONS preflight: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, preflightResponse.Body); err != nil {
+		t.Fatalf("drain preflight response: %v", err)
+	}
+	preflightResponse.Body.Close()
+	if preflightResponse.StatusCode != http.StatusOK {
+		t.Fatalf("OPTIONS preflight = %d, want %d (CORS short-circuit)", preflightResponse.StatusCode, http.StatusOK)
+	}
+
 	// Scrape the private endpoint. The private surface auto-generates a
 	// self-signed loopback cert, so the scrape skips TLS verification (the
 	// orlop e2e suite pattern); DisableAuth above makes the anonymous scrape
@@ -155,6 +190,7 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 		`path="` + apiPrefix + `/channels"`,
 		`code="200"`,
 		`path="/other"`,
+		`method="OPTIONS"`,
 		"gecko_apiserver_request_duration_seconds",
 		"gecko_apiserver_inflight_requests",
 	} {
@@ -164,16 +200,22 @@ func TestPublicMetricsServedOnPrivateEndpointOnly(t *testing.T) {
 	}
 
 	// The public router must not serve /metrics (APIS-05, public half).
+	// The probe carries the ESPv2 identity header so the response reflects
+	// route absence rather than an authentication rejection: a 401 from
+	// authn would also satisfy a naive not-2xx check even if a /metrics
+	// route existed.
 	publicMetricsRequest, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/metrics", nil)
 	if err != nil {
 		t.Fatalf("create public /metrics request: %v", err)
 	}
+	publicMetricsRequest.Header.Set(constants.HeaderEndpointAPIUserInfo, userInfo)
 	publicMetricsResponse, err := client.Do(publicMetricsRequest)
 	if err != nil {
 		t.Fatalf("GET public /metrics: %v", err)
 	}
 	publicMetricsResponse.Body.Close()
-	if publicMetricsResponse.StatusCode >= 200 && publicMetricsResponse.StatusCode < 300 {
-		t.Errorf("GET public /metrics = %d, want a status outside 200-299", publicMetricsResponse.StatusCode)
+	if publicMetricsResponse.StatusCode != http.StatusNotFound && publicMetricsResponse.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET public /metrics = %d, want 404/405 (authenticated probe: the route must not exist, not an authn rejection)",
+			publicMetricsResponse.StatusCode)
 	}
 }

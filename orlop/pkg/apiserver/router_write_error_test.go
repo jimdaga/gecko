@@ -59,7 +59,7 @@ func TestUnsupportedResponseWriteFailure(t *testing.T) {
 				if err := publicRegistry.Register(publicInfo); err != nil {
 					t.Fatal(err)
 				}
-				router, err := setupConvertingRouter(publicRegistry, privateRegistry, conversion.NewConverter(publicScheme, privateScheme, ""), privateScheme, nil, nil, nil)
+				router, err := setupConvertingRouter(publicRegistry, privateRegistry, conversion.NewConverter(publicScheme, privateScheme, ""), privateScheme, nil, nil, nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
