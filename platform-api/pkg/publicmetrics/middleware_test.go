@@ -425,24 +425,42 @@ func TestMiddleware_PanicStillRecordsCompletion(t *testing.T) {
 	bucket := apiPrefix + "/namespaces/{namespace}/clusters/{name}"
 	path := apiPrefix + "/namespaces/customer/clusters/c1"
 
-	t.Run("panic before any write keeps the implicit-200 code", func(t *testing.T) {
+	t.Run("panic before any write records a bounded failure code", func(t *testing.T) {
 		router := newTestRouter(t, panickingMiddleware(0))
-		counterBefore := publicRequestCount(t, http.MethodGet, bucket, "200")
-		histogramBefore, _ := publicHistogramSamples(t, http.MethodGet, bucket, "200")
+		counterBefore := publicRequestCount(t, http.MethodGet, bucket, "500")
+		histogramBefore, _ := publicHistogramSamples(t, http.MethodGet, bucket, "500")
 
 		fireExpectPanic(t, router, http.MethodGet, path)
 
 		if got := publicInflightValue(t, bucket); got != 0 {
 			t.Fatalf("inflight after handler panic = %v, want 0 (no permanent gauge leak)", got)
 		}
-		if got := publicRequestCount(t, http.MethodGet, bucket, "200"); got != counterBefore+1 {
+		if got := publicRequestCount(t, http.MethodGet, bucket, "500"); got != counterBefore+1 {
 			t.Fatalf("panicked request must still be counted: requests_total delta = %v, want 1",
 				got-counterBefore)
 		}
-		histogramAfter, _ := publicHistogramSamples(t, http.MethodGet, bucket, "200")
+		histogramAfter, _ := publicHistogramSamples(t, http.MethodGet, bucket, "500")
 		if histogramAfter != histogramBefore+1 {
 			t.Fatalf("panicked request must still be observed: histogram sample count delta = %d, want 1",
 				histogramAfter-histogramBefore)
+		}
+	})
+
+	t.Run("second WriteHeader does not overwrite the first recorded code", func(t *testing.T) {
+		router := newTestRouter(t)
+		router.Get("/double-header", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		counterBefore := publicRequestCount(t, http.MethodGet, otherBucket, "201")
+
+		fire(t, router, http.MethodGet, "/double-header")
+
+		if got := publicRequestCount(t, http.MethodGet, otherBucket, "201"); got != counterBefore+1 {
+			t.Fatalf("first written code must win: requests_total{code=201} delta = %v, want 1", got-counterBefore)
+		}
+		if got := publicRequestCount(t, http.MethodGet, otherBucket, "500"); got != 0 {
+			t.Fatalf("second WriteHeader must not be recorded: requests_total{code=500} = %v, want 0", got)
 		}
 	})
 

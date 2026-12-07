@@ -5,12 +5,14 @@
 // requests — are recorded into the component-base legacyregistry, which only
 // the private Kubernetes API port serves at /metrics; the public router has
 // no metrics endpoint. Label cardinality is bounded by construction (D-08):
-// path label values are fixed at 23 (22 route patterns plus the /other
-// fallback), the method label is normalized to a fixed set of 8 values, and
-// codes form a bounded occurring set produced only by Gecko handlers and
+// path label values are the fixed set of route-pattern buckets derived from
+// the configured public resources plus the /other fallback (the exact set is
+// pinned by TestBuckets_ExactPatternSet and changes only with the resource
+// registration), the method label is normalized to a fixed set of 8 values,
+// and codes form a bounded occurring set produced only by Gecko handlers and
 // middleware, keeping the active gecko_apiserver_* estate within the agreed
-// ~2,000-series budget. Cardinality alerting belongs to GCP-1581 and is
-// deliberately not enforced at runtime.
+// ~2,000-series budget at the current resource set. Cardinality alerting
+// belongs to GCP-1581 and is deliberately not enforced at runtime.
 package publicmetrics
 
 import (
@@ -116,6 +118,14 @@ func Middleware(config Config) func(http.Handler) http.Handler {
 			}
 			recorder := newStatusRecorder(w)
 			start := time.Now()
+			record := func(code int) {
+				c := strconv.Itoa(code)
+				if !watch {
+					inflight.WithLabelValues(bucket).Dec()
+					durations.WithLabelValues(method, bucket, c).Observe(time.Since(start).Seconds())
+				}
+				requests.WithLabelValues(method, bucket, c).Inc()
+			}
 			// Completion is recorded in a deferred closure so it also runs
 			// while a handler panic unwinds (WR-01): nothing in orlop's
 			// public middleware chain recovers, and net/http recovers the
@@ -123,14 +133,20 @@ func Middleware(config Config) func(http.Handler) http.Handler {
 			// permanently leak the in-flight gauge and silently drop the
 			// panicked request from all three metrics. The panic still
 			// propagates once this closure returns, preserving crash
-			// semantics — only the recording becomes panic-safe.
+			// semantics — only the recording becomes panic-safe. A panic
+			// before any response byte was written is recorded as 500, not
+			// the recorder's implicit-200 default: net/http aborts the
+			// connection rather than returning a success.
 			defer func() {
-				code := strconv.Itoa(recorder.status)
-				if !watch {
-					inflight.WithLabelValues(bucket).Dec()
-					durations.WithLabelValues(method, bucket, code).Observe(time.Since(start).Seconds())
+				if p := recover(); p != nil {
+					code := recorder.status
+					if !recorder.wrote {
+						code = http.StatusInternalServerError
+					}
+					record(code)
+					panic(p)
 				}
-				requests.WithLabelValues(method, bucket, code).Inc()
+				record(recorder.status)
 			}()
 			next.ServeHTTP(recorder, r)
 		})
@@ -159,15 +175,40 @@ func normalizeMethod(method string) string {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 }
 
 func newStatusRecorder(w http.ResponseWriter) *statusRecorder {
 	return &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 }
 
+// WriteHeader records only the FIRST status code: net/http ignores
+// subsequent calls, so a handler that writes 201 and then calls
+// WriteHeader(500) must not overwrite the recorded 201.
 func (r *statusRecorder) WriteHeader(code int) {
-	r.status = code
+	if !r.wrote {
+		r.status = code
+		r.wrote = true
+	}
 	r.ResponseWriter.WriteHeader(code)
+}
+
+// Write marks the response as written on the first body byte: a handler
+// that writes without calling WriteHeader gets the implicit 200, and a
+// later WriteHeader must not overwrite it.
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if !r.wrote {
+		r.status = http.StatusOK
+		r.wrote = true
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+// Unwrap exposes the wrapped writer so http.ResponseController features
+// (SetWriteDeadline, EnableFullDuplex, ...) keep working when metrics are
+// enabled.
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
 }
 
 // Flush passes through to the wrapped writer. It is mandatory: orlop's watch
