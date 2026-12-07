@@ -20,7 +20,12 @@ spec:
         # in-cluster connection.
         insecureSkipVerify: true
       metricRelabeling:
+        # Keep the operational families plus the authn/authz attempt
+        # counters — the probing signals for the anonymous endpoint. The
+        # two auth counters are exact matches (no trailing .*), so the
+        # username-labeled authenticated_user_requests and the auth
+        # duration histograms stay out of Cloud Monitoring.
         - action: keep
-          regex: ^(apiserver_|gecko_|replication_|go_|process_).*
+          regex: ^(?:(apiserver_|gecko_|replication_|go_|process_).*|authentication_attempts|authorization_attempts_total)$
           sourceLabels: [__name__]
 {{- end }}

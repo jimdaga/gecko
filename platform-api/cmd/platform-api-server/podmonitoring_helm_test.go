@@ -13,10 +13,13 @@ import (
 // anchored (compiled as ^(?s:<regex>)$ in prometheus/model/relabel), so the
 // trailing .* is required for prefix matching: a bare ^(...) alternation
 // would keep only series whose entire name is exactly one of the prefixes —
-// no real series — and drop everything in production. The filter only
-// executes inside the GMP collector, so its coverage is pinned here
+// no real series — and drop everything in production. The authn/authz
+// attempt counters are kept by exact name instead: broadening them to a
+// prefix would also collect the username-labeled
+// authenticated_user_requests and the auth duration histograms. The filter
+// only executes inside the GMP collector, so its coverage is pinned here
 // (SCRA-03, research Pitfall 3).
-const keepFilterRegex = `^(apiserver_|gecko_|replication_|go_|process_).*`
+const keepFilterRegex = `^(?:(apiserver_|gecko_|replication_|go_|process_).*|authentication_attempts|authorization_attempts_total)$`
 
 // helmTemplateAll renders the full chart (no --show-only) with the same base
 // settings as helmTemplateOutput, returning Helm's exact bytes. Needed for
@@ -109,10 +112,11 @@ func TestPrivateMetricsAlwaysAllowHelm(t *testing.T) {
 	}
 }
 
-// The keep-filter regex must cover every series family the private endpoint
-// serves and reject unrelated families (SCRA-03 "not dropped by metric
-// filters"). The regex-coverage assertions are plain Go and always run; the
-// render cross-check additionally pins the shipped manifest to the tested
+// The keep-filter regex must keep every series family intended for GMP
+// collection — the operational families plus the auth probing counters —
+// and reject the rest (SCRA-03 "not dropped by metric filters"). The
+// regex-coverage assertions are plain Go and always run; the render
+// cross-check additionally pins the shipped manifest to the tested
 // constant when HELM_BIN is available.
 func TestKeepFilterRegex(t *testing.T) {
 	re := regexp.MustCompile(keepFilterRegex)
@@ -124,6 +128,11 @@ func TestKeepFilterRegex(t *testing.T) {
 		"replication_readonly_write_rejections_total",
 		"go_goroutines",
 		"process_resident_memory_bytes",
+		// Probing signals for the anonymous endpoint: the authn/authz
+		// attempt counters (apiserver v0.37 registers the authn counter
+		// without the _total suffix).
+		"authentication_attempts",
+		"authorization_attempts_total",
 	} {
 		if !re.MatchString(series) {
 			t.Fatalf("keep filter regex %q drops required series %q", keepFilterRegex, series)
@@ -132,9 +141,15 @@ func TestKeepFilterRegex(t *testing.T) {
 	for _, decoy := range []string{
 		"kube_state_metrics_labels_total",
 		"prometheus_http_requests_total",
+		// Username-labeled auth series must stay out of Cloud Monitoring;
+		// together with the duration histograms it also pins that the two
+		// auth counters above are exact matches, not prefixes.
+		"authenticated_user_requests",
+		"authentication_duration_seconds",
+		"authorization_duration_seconds",
 	} {
 		if re.MatchString(decoy) {
-			t.Fatalf("keep filter regex %q keeps unrelated series %q", keepFilterRegex, decoy)
+			t.Fatalf("keep filter regex %q keeps excluded series %q", keepFilterRegex, decoy)
 		}
 	}
 
